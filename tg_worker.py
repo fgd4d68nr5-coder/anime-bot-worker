@@ -428,9 +428,10 @@ def _range_download(url, dest, start, end, on_chunk=None, timeout=90, should_sto
 
 def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
     """Downloads a file with N parallel HTTP Range connections (much faster than one stream)."""
-    if not size or size < 1 * 1024 * 1024 or threads <= 1:
+    if threads <= 1:
         return http_download(url, dest, on_bytes)
 
+    # size может быть неизвестен (прямой mp4 из CVH) — узнаём через Range-пробу 0-1.
     try:
         req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=0-1"})
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -442,6 +443,9 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
             if status != 206:
                 raise RuntimeError("no range support")
     except Exception:
+        return http_download(url, dest, on_bytes)
+
+    if not size or size < 1 * 1024 * 1024:
         return http_download(url, dest, on_bytes)
 
     with open(dest, "wb") as f:
@@ -2073,97 +2077,9 @@ def process(job):
                 time.sleep(1.5 * (attempt + 1))
 
 
-
-def _bench_pull(url, a, b, timeout=40):
-    req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=%d-%d" % (a, b)})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        st = r.status
-        got = 0
-        while True:
-            c = r.read(262144)
-            if not c:
-                break
-            got += len(c)
-        return st, got
-
-
-def _bench_pull_ip(ip, host, path, a, b, timeout=40):
-    import socket, ssl as _ssl
-    ctx = _ssl._create_unverified_context()
-    raw = socket.create_connection((ip, 443), timeout=timeout)
-    s = ctx.wrap_socket(raw, server_hostname=host)
-    try:
-        req = "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nRange: bytes=%d-%d\r\nConnection: close\r\n\r\n" % (path, host, HLS_UA, a, b)
-        s.sendall(req.encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-        head, _, rest = buf.partition(b"\r\n\r\n")
-        try:
-            status = int(head.split(b" ")[1])
-        except Exception:
-            status = 0
-        got = len(rest)
-        while True:
-            chunk = s.recv(262144)
-            if not chunk:
-                break
-            got += len(chunk)
-        return status, got, head[:120]
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
-
-
-def _bench():
-    log("BENCH2 start runner")
-    API = "https://plapi.cdnvideohub.com/api/v1"
-    hdr = {"User-Agent": HLS_UA, "Accept": "application/json", "Origin": "https://yummy-anime.ru", "Referer": "https://yummy-anime.ru/"}
-    def jget(url):
-        with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=20) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
-    pl = jget(API + "/player/sv/playlist?pub=745&id=65323&aggr=mali&inct=true&ep=1")
-    item = [x for x in (pl.get("items") or []) if str(x.get("voiceStudio")) == "AniLibria" and str(x.get("episode")) == "1"][0]
-    v = jget(API + "/player/sv/video/" + str(item["vkId"]) + "?vt=" + str(pl.get("vt") or ""))
-    u = (v.get("sources") or {}).get("mpegHighUrl") or ""
-    from urllib.parse import urlsplit, parse_qs, unquote
-    sp = urlsplit(u)
-    q = parse_qs(sp.query)
-    ips = [x for x in unquote(q.get("urls", [""])[0]).split(";") if x]
-    log("BENCH2 host=%s urls=%s path_len=%d" % (sp.netloc, ips, len(sp.path)))
-    path = sp.path + ("?" + sp.query if sp.query else "")
-
-    def timed(label, fn):
-        t0 = time.time()
-        try:
-            res = fn()
-            dt = time.time() - t0
-            log("BENCH2 %s: %.2fs got=%s status=%s => %.2f MB/s" % (label, dt, res[1], res[0], (res[1] / 1048576.0) / max(dt, 0.05)))
-        except Exception as e:
-            log("BENCH2 %s FAILED: %s" % (label, str(e)[:140]))
-
-    # A: 30MB через hostname (сжигаем burst)
-    timed("A hostname 30MB", lambda: _bench_pull(u, 0, 30 * 1048576 - 1))
-    # B: сразу после — 6MB через hostname (ожидаем throttle)
-    timed("B hostname 6MB after burst", lambda: _bench_pull(u, 40 * 1048576, 46 * 1048576 - 1))
-    # C: 6MB через edge IP #1 и #2
-    for i, ip in enumerate(ips[:3]):
-        timed("C ip%s 6MB" % ip, lambda ip=ip: _bench_pull_ip(ip, sp.netloc, path, 50 * 1048576 + i * 8 * 1048576, 56 * 1048576 + i * 8 * 1048576 - 1))
-    # D: ещё раз hostname 6MB (проверяем, жив ли throttle)
-    timed("D hostname 6MB again", lambda: _bench_pull(u, 80 * 1048576, 86 * 1048576 - 1))
-    log("BENCH2 done")
-
-
 def main():
     drain = "--drain" in sys.argv  # GitHub Actions mode: process queue and exit when empty
     log("TG Media Bot download worker", VERSION, "(drain)" if drain else "")
-    _bench()
-    return 0
     if not CFG["APP_URL"] or not CFG["WORKER_SECRET"] or not CFG["BOT_TOKEN"]:
         log("ERROR: заполните worker_config.json / env (APP_URL, WORKER_SECRET, BOT_TOKEN)")
         return 1
