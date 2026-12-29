@@ -45,7 +45,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.4"
+VERSION = "5.5"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -620,33 +620,41 @@ def _drop_keepalive():
 
 
 def _http_get_keepalive(url, timeout=60):
-    """GET with a per-thread persistent connection (HLS has hundreds of segments)."""
-    u = urllib.parse.urlsplit(url)
-    conns = getattr(_tls, "conns", None)
-    if conns is None:
-        conns = {}
-        _tls.conns = conns
-    c = conns.get(u.netloc)
-    if c is None:
-        if u.scheme == "https":
-            c = http.client.HTTPSConnection(u.netloc, timeout=timeout)
-        else:
-            c = http.client.HTTPConnection(u.netloc, timeout=timeout)
-        conns[u.netloc] = c
-    path = u.path + ("?" + u.query if u.query else "")
-    c.request("GET", path, headers={"User-Agent": HLS_UA, "Accept": "*/*", "Connection": "keep-alive"})
-    r = c.getresponse()
-    try:
-        data = r.read()
-        status = r.status
-        clen = r.getheader("Content-Length")
-    finally:
-        if r.will_close:
-            try:
-                c.close()
-            except Exception:
-                pass
-            conns.pop(u.netloc, None)
+    """GET with a per-thread persistent connection (HLS has hundreds of segments).
+    Follows 301/302/303/307/308 redirects (Kodik solodcdn отдаёт 302 на сегменты)."""
+    status, clen, data = 0, None, b""
+    for _hop in range(6):
+        u = urllib.parse.urlsplit(url)
+        conns = getattr(_tls, "conns", None)
+        if conns is None:
+            conns = {}
+            _tls.conns = conns
+        c = conns.get(u.netloc)
+        if c is None:
+            if u.scheme == "https":
+                c = http.client.HTTPSConnection(u.netloc, timeout=timeout)
+            else:
+                c = http.client.HTTPConnection(u.netloc, timeout=timeout)
+            conns[u.netloc] = c
+        path = u.path + ("?" + u.query if u.query else "")
+        c.request("GET", path, headers={"User-Agent": HLS_UA, "Accept": "*/*", "Connection": "keep-alive"})
+        r = c.getresponse()
+        try:
+            location = r.getheader("Location") if r.status in (301, 302, 303, 307, 308) else None
+            data = r.read()
+            status = r.status
+            clen = r.getheader("Content-Length")
+        finally:
+            if r.will_close:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+                conns.pop(u.netloc, None)
+        if location:
+            url = urllib.parse.urljoin(url, location)
+            continue
+        return status, clen, data
     return status, clen, data
 
 
