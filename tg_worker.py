@@ -19,6 +19,7 @@ Speed (v3.1):
 Needed for big single-file uploads: TG_API_ID / TG_API_HASH (my.telegram.org).
 Run:  python3 tg_worker.py [--drain]
 """
+import base64
 import concurrent.futures
 import http.client
 import json
@@ -44,7 +45,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.3"
+VERSION = "5.4"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1978,6 +1979,138 @@ def send_cached_mtproto(job, title, cached):
         return False
 
 
+
+# ---------------------------------------------------------------------------
+# Kodik: iframe -> vInfo -> POST /ftor (cookies DDoS-Guard) -> m3u8 links
+# С IP Vercel ftor часто отдаёт пустой 200, с IP GitHub-раннера — работает,
+# поэтому Kodik-серии резолвятся прямо здесь и качаются обычным HLS-путём.
+# ---------------------------------------------------------------------------
+
+KODIK_ORIGIN = "https://kodikplayer.com"
+
+
+def _kodik_decode_src(src):
+    s = str(src or "")
+    if not s:
+        return ""
+    if s.startswith("//"):
+        return "https:" + s
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if 65 <= o <= 90:
+            o = 65 + (o - 65 + 18) % 26
+        elif 97 <= o <= 122:
+            o = 97 + (o - 97 + 18) % 26
+        out.append(chr(o))
+    try:
+        b64 = re.sub(r"[^A-Za-z0-9+/=]", "", "".join(out))
+        b64 += "=" * ((4 - len(b64) % 4) % 4)
+        return base64.b64decode(b64).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _kodik_resolve(iframe):
+    req = urllib.request.Request(
+        iframe,
+        headers={
+            "User-Agent": HLS_UA,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "ru",
+            "Referer": "https://yummy-anime.ru/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        html = r.read().decode("utf-8", "replace")
+        cookies = r.headers.get_all("Set-Cookie") or []
+
+    def grab(pat):
+        mm = re.search(pat, html)
+        return mm.group(1) if mm else ""
+
+    vtype = grab(r"vInfo\.type\s*=\s*'([^']*)'")
+    vhash = grab(r"vInfo\.hash\s*=\s*'([^']*)'")
+    vid = grab(r"vInfo\.id\s*=\s*'([^']*)'")
+    if not (vtype and vhash and vid):
+        raise RuntimeError("kodik: vInfo не найден на странице")
+
+    ck = "; ".join(c.split(";")[0].strip() for c in cookies if c.strip())
+    body = urllib.parse.urlencode({"type": vtype, "hash": vhash, "id": vid}).encode()
+    fh = {
+        "User-Agent": HLS_UA,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": KODIK_ORIGIN,
+        "Referer": iframe,
+    }
+    if ck:
+        fh["Cookie"] = ck
+    with urllib.request.urlopen(urllib.request.Request(KODIK_ORIGIN + "/ftor", data=body, headers=fh), timeout=30) as r:
+        text = r.read().decode("utf-8", "replace")
+    if not text.strip().startswith("{"):
+        raise RuntimeError("kodik: ftor вернул пустой ответ (DDoS-Guard)")
+    try:
+        links = (json.loads(text).get("links") or {})
+    except Exception:
+        raise RuntimeError("kodik: не разобрал ответ ftor")
+    qmap = {}
+    for q, arr in links.items():
+        try:
+            n = int(q)
+        except Exception:
+            continue
+        if not isinstance(arr, list) or not arr:
+            continue
+        best = next((x for x in arr if "mpegurl" in str(x.get("type") or "").lower()), arr[0])
+        url = _kodik_decode_src(best.get("src"))
+        if url.startswith("http"):
+            qmap[n] = url
+    if not qmap:
+        raise RuntimeError("kodik: нет ссылок на видео")
+    return qmap
+
+
+def _kodik_pick_quality(qmap, want_label, max_height):
+    want = 0
+    mm = re.match(r"(\d+)", str(want_label or ""))
+    if mm:
+        want = int(mm.group(1))
+    if not want and max_height:
+        try:
+            want = int(max_height)
+        except Exception:
+            want = 0
+    if want and want in qmap:
+        return want
+    cap = want or 720
+    cands = [k for k in qmap if k <= cap]
+    if cands:
+        return max(cands)
+    return min(qmap)
+
+
+def download_kodik(job, workdir):
+    title = esc((job.get("title") or "")[:200])
+    set_status(job, f"⬇️ Готовлю поток: <b>{title}</b>…")
+    set_progress(job, 2, "kodik")
+    iframe = str(job.get("url") or "")
+    if not iframe.startswith("https://"):
+        raise RuntimeError("kodik: некорректная ссылка iframe")
+    qmap = _kodik_resolve(iframe)
+    q = _kodik_pick_quality(qmap, job.get("quality"), job.get("maxHeight"))
+    log(f"kodik: picked {q}p (want={job.get('quality') or job.get('maxHeight') or '-'}) from {sorted(qmap.keys())}")
+    set_progress(job, 4, "kodik")
+    sub = dict(job)
+    sub["type"] = "hls"
+    sub["url"] = qmap[q]
+    sub["directUrl"] = qmap[q]
+    sub["maxHeight"] = q
+    sub["quality"] = f"{q}p"
+    return download_hls(sub, workdir)
+
+
 def process(job):
     log("job", job.get("id"), job.get("type"), (job.get("title") or "")[:70])
     workdir = tempfile.mkdtemp(prefix="tgdl_")
@@ -2027,6 +2160,8 @@ def process(job):
                 path, audio_only = download_youtube(job, workdir)
             elif jtype == "direct":
                 path, audio_only = download_direct(job, workdir)
+            elif jtype == "kodik":
+                path, audio_only = download_kodik(job, workdir)
             else:
                 raise RuntimeError("неизвестный тип задачи")
             diag["dlMs"] = int((time.time() - t_dl) * 1000)
