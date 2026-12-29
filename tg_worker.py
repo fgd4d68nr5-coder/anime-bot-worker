@@ -2077,9 +2077,46 @@ def process(job):
                 time.sleep(1.5 * (attempt + 1))
 
 
+
+def _bench3():
+    import re as _re
+    log("KBENCH start")
+    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    iframe = "https://kodikplayer.com/season/85614/a1b8ca6f5dcc6bff2ac6d2155569c630/720p?translations=false&only_episode=true&only_season=true&episode=1"
+    req = urllib.request.Request(iframe, headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru", "Referer": "https://yummy-anime.ru/"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            status = r.status
+            html = r.read().decode("utf-8", "replace")
+            cookies = r.headers.get_all("Set-Cookie") or []
+    except Exception as e:
+        log("KBENCH page failed", repr(e)[:220])
+        return
+    log("KBENCH page", status, "len", len(html), "cookies", len(cookies))
+    mtype = _re.search(r"vInfo\.type\s*=\s*'([^']*)'", html)
+    mhash = _re.search(r"vInfo\.hash\s*=\s*'([^']*)'", html)
+    mid = _re.search(r"vInfo\.id\s*=\s*'([^']*)'", html)
+    log("KBENCH vInfo", mtype and mtype.group(1), mhash and mhash.group(1), mid and mid.group(1))
+    if not (mtype and mhash and mid):
+        return
+    ck = "; ".join(c.split(";")[0].strip() for c in cookies if c.strip())
+    body = urllib.parse.urlencode({"type": mtype.group(1), "hash": mhash.group(1), "id": mid.group(1)}).encode()
+    fh = {"User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json, text/javascript, */*; q=0.01", "X-Requested-With": "XMLHttpRequest", "Origin": "https://kodikplayer.com", "Referer": iframe}
+    if ck:
+        fh["Cookie"] = ck
+    try:
+        with urllib.request.urlopen(urllib.request.Request("https://kodikplayer.com/ftor", data=body, headers=fh), timeout=25) as r:
+            t = r.read().decode("utf-8", "replace")
+            log("KBENCH ftor", r.status, "len", len(t), "head", t[:180].replace("\n", " "))
+    except Exception as e:
+        log("KBENCH ftor failed", repr(e)[:220])
+
+
 def main():
     drain = "--drain" in sys.argv  # GitHub Actions mode: process queue and exit when empty
     log("TG Media Bot download worker", VERSION, "(drain)" if drain else "")
+    _bench3()
+    return 0
     if not CFG["APP_URL"] or not CFG["WORKER_SECRET"] or not CFG["BOT_TOKEN"]:
         log("ERROR: заполните worker_config.json / env (APP_URL, WORKER_SECRET, BOT_TOKEN)")
         return 1
