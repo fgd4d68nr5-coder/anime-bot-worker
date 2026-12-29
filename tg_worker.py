@@ -2073,9 +2073,75 @@ def process(job):
                 time.sleep(1.5 * (attempt + 1))
 
 
+
+def _bench_pull(url, a, b, timeout=40):
+    req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=%d-%d" % (a, b)})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        got = 0
+        while True:
+            c = r.read(262144)
+            if not c:
+                break
+            got += len(c)
+        return got
+
+
+def _bench():
+    log("BENCH start runner")
+    API = "https://plapi.cdnvideohub.com/api/v1"
+    hdr = {"User-Agent": HLS_UA, "Accept": "application/json", "Origin": "https://yummy-anime.ru", "Referer": "https://yummy-anime.ru/"}
+    def jget(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=20) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    fresh = ""
+    try:
+        pl = jget(API + "/player/sv/playlist?pub=745&id=65323&aggr=mali&inct=true&ep=1")
+        item = [x for x in (pl.get("items") or []) if str(x.get("voiceStudio")) == "AniLibria" and str(x.get("episode")) == "1"][0]
+        v = jget(API + "/player/sv/video/" + str(item["vkId"]) + "?vt=" + str(pl.get("vt") or ""))
+        src = v.get("sources") or {}
+        fresh = src.get("mpegHighUrl") or ""
+        log("BENCH fresh720:", fresh[:300])
+        log("BENCH fresh480:", (src.get("mpegMediumUrl") or "")[:300])
+    except Exception as e:
+        log("BENCH resolve failed", repr(e)[:200])
+
+    old = "https://ok6-14.vkuser.net/?expires=1798589152658&srcIp=3.68.88.186&pr=90&srcAg=CHROME&ms=95.142.206.141&type=3&sig=4NsjK0cLsk0&ct=0&urls=176.112.172.28%3B185.180.203.78&clientType=46&zs=43&id=22874588121823"
+
+    def timed_range(label, url, threads, chunk):
+        got = [0] * threads
+        errs = [None] * threads
+        base = 4 * 1048576
+        def one(i):
+            a = base + i * chunk
+            b = a + chunk - 1
+            try:
+                got[i] = _bench_pull(url, a, b)
+            except Exception as e:
+                errs[i] = str(e)[:100]
+        t0 = time.time()
+        ths = [threading.Thread(target=one, args=(i,)) for i in range(threads)]
+        for t in ths: t.start()
+        for t in ths: t.join()
+        dt = time.time() - t0
+        tot = sum(got) / 1048576.0
+        log("BENCH %s x%d: %.1fs %.1fMB => %.2f MB/s errs=%s" % (label, threads, dt, tot, tot / max(dt, 0.05), [e for e in errs if e][:2]))
+
+    targets = []
+    if fresh:
+        targets.append(("fresh", fresh))
+    targets.append(("old", old))
+    for name, u in targets:
+        timed_range(name, u, 1, 8 * 1048576)
+        timed_range(name, u, 8, 2 * 1048576)
+    log("BENCH done")
+
+
 def main():
     drain = "--drain" in sys.argv  # GitHub Actions mode: process queue and exit when empty
     log("TG Media Bot download worker", VERSION, "(drain)" if drain else "")
+    if os.environ.get("BENCH_ALWAYS") or True:
+        _bench()
+        return 0
     if not CFG["APP_URL"] or not CFG["WORKER_SECRET"] or not CFG["BOT_TOKEN"]:
         log("ERROR: заполните worker_config.json / env (APP_URL, WORKER_SECRET, BOT_TOKEN)")
         return 1
