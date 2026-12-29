@@ -1474,12 +1474,13 @@ def download_direct(job, workdir):
     def on_prog(g, t):
         set_status(job, f"⬇️ Скачано {g // 1048576} МБ")
         if t and t > 0:
-            set_progress(job, 5 + int(g * 78 / t), "direct")
+            set_progress(job, 5 + int(g * 87 / t), "direct")
         else:
             # unknown Content-Length: keep an indeterminate-ish value instead of jumping to 100%
             set_progress(job, 30, "direct")
 
-    http_download(job["url"], out, on_prog)
+    # Параллельные Range-соединения (okcdn отдаёт 206) — в разы быстрее одиночного потока.
+    http_download_parallel(job["url"], out, None, on_prog, threads=max(8, DL_THREADS))
     return out, False
 
 
