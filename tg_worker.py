@@ -2077,71 +2077,93 @@ def process(job):
 def _bench_pull(url, a, b, timeout=40):
     req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=%d-%d" % (a, b)})
     with urllib.request.urlopen(req, timeout=timeout) as r:
+        st = r.status
         got = 0
         while True:
             c = r.read(262144)
             if not c:
                 break
             got += len(c)
-        return got
+        return st, got
+
+
+def _bench_pull_ip(ip, host, path, a, b, timeout=40):
+    import socket, ssl as _ssl
+    ctx = _ssl._create_unverified_context()
+    raw = socket.create_connection((ip, 443), timeout=timeout)
+    s = ctx.wrap_socket(raw, server_hostname=host)
+    try:
+        req = "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nRange: bytes=%d-%d\r\nConnection: close\r\n\r\n" % (path, host, HLS_UA, a, b)
+        s.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        try:
+            status = int(head.split(b" ")[1])
+        except Exception:
+            status = 0
+        got = len(rest)
+        while True:
+            chunk = s.recv(262144)
+            if not chunk:
+                break
+            got += len(chunk)
+        return status, got, head[:120]
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
 
 
 def _bench():
-    log("BENCH start runner")
+    log("BENCH2 start runner")
     API = "https://plapi.cdnvideohub.com/api/v1"
     hdr = {"User-Agent": HLS_UA, "Accept": "application/json", "Origin": "https://yummy-anime.ru", "Referer": "https://yummy-anime.ru/"}
     def jget(url):
         with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=20) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
-    fresh = ""
-    try:
-        pl = jget(API + "/player/sv/playlist?pub=745&id=65323&aggr=mali&inct=true&ep=1")
-        item = [x for x in (pl.get("items") or []) if str(x.get("voiceStudio")) == "AniLibria" and str(x.get("episode")) == "1"][0]
-        v = jget(API + "/player/sv/video/" + str(item["vkId"]) + "?vt=" + str(pl.get("vt") or ""))
-        src = v.get("sources") or {}
-        fresh = src.get("mpegHighUrl") or ""
-        log("BENCH fresh720:", fresh[:300])
-        log("BENCH fresh480:", (src.get("mpegMediumUrl") or "")[:300])
-    except Exception as e:
-        log("BENCH resolve failed", repr(e)[:200])
+    pl = jget(API + "/player/sv/playlist?pub=745&id=65323&aggr=mali&inct=true&ep=1")
+    item = [x for x in (pl.get("items") or []) if str(x.get("voiceStudio")) == "AniLibria" and str(x.get("episode")) == "1"][0]
+    v = jget(API + "/player/sv/video/" + str(item["vkId"]) + "?vt=" + str(pl.get("vt") or ""))
+    u = (v.get("sources") or {}).get("mpegHighUrl") or ""
+    from urllib.parse import urlsplit, parse_qs, unquote
+    sp = urlsplit(u)
+    q = parse_qs(sp.query)
+    ips = [x for x in unquote(q.get("urls", [""])[0]).split(";") if x]
+    log("BENCH2 host=%s urls=%s path_len=%d" % (sp.netloc, ips, len(sp.path)))
+    path = sp.path + ("?" + sp.query if sp.query else "")
 
-    old = "https://ok6-14.vkuser.net/?expires=1798589152658&srcIp=3.68.88.186&pr=90&srcAg=CHROME&ms=95.142.206.141&type=3&sig=4NsjK0cLsk0&ct=0&urls=176.112.172.28%3B185.180.203.78&clientType=46&zs=43&id=22874588121823"
-
-    def timed_range(label, url, threads, chunk):
-        got = [0] * threads
-        errs = [None] * threads
-        base = 4 * 1048576
-        def one(i):
-            a = base + i * chunk
-            b = a + chunk - 1
-            try:
-                got[i] = _bench_pull(url, a, b)
-            except Exception as e:
-                errs[i] = str(e)[:100]
+    def timed(label, fn):
         t0 = time.time()
-        ths = [threading.Thread(target=one, args=(i,)) for i in range(threads)]
-        for t in ths: t.start()
-        for t in ths: t.join()
-        dt = time.time() - t0
-        tot = sum(got) / 1048576.0
-        log("BENCH %s x%d: %.1fs %.1fMB => %.2f MB/s errs=%s" % (label, threads, dt, tot, tot / max(dt, 0.05), [e for e in errs if e][:2]))
+        try:
+            res = fn()
+            dt = time.time() - t0
+            log("BENCH2 %s: %.2fs got=%s status=%s => %.2f MB/s" % (label, dt, res[1], res[0], (res[1] / 1048576.0) / max(dt, 0.05)))
+        except Exception as e:
+            log("BENCH2 %s FAILED: %s" % (label, str(e)[:140]))
 
-    targets = []
-    if fresh:
-        targets.append(("fresh", fresh))
-    targets.append(("old", old))
-    for name, u in targets:
-        timed_range(name, u, 1, 8 * 1048576)
-        timed_range(name, u, 8, 2 * 1048576)
-    log("BENCH done")
+    # A: 30MB через hostname (сжигаем burst)
+    timed("A hostname 30MB", lambda: _bench_pull(u, 0, 30 * 1048576 - 1))
+    # B: сразу после — 6MB через hostname (ожидаем throttle)
+    timed("B hostname 6MB after burst", lambda: _bench_pull(u, 40 * 1048576, 46 * 1048576 - 1))
+    # C: 6MB через edge IP #1 и #2
+    for i, ip in enumerate(ips[:3]):
+        timed("C ip%s 6MB" % ip, lambda ip=ip: _bench_pull_ip(ip, sp.netloc, path, 50 * 1048576 + i * 8 * 1048576, 56 * 1048576 + i * 8 * 1048576 - 1))
+    # D: ещё раз hostname 6MB (проверяем, жив ли throttle)
+    timed("D hostname 6MB again", lambda: _bench_pull(u, 80 * 1048576, 86 * 1048576 - 1))
+    log("BENCH2 done")
 
 
 def main():
     drain = "--drain" in sys.argv  # GitHub Actions mode: process queue and exit when empty
     log("TG Media Bot download worker", VERSION, "(drain)" if drain else "")
-    if os.environ.get("BENCH_ALWAYS") or True:
-        _bench()
-        return 0
+    _bench()
+    return 0
     if not CFG["APP_URL"] or not CFG["WORKER_SECRET"] or not CFG["BOT_TOKEN"]:
         log("ERROR: заполните worker_config.json / env (APP_URL, WORKER_SECRET, BOT_TOKEN)")
         return 1
